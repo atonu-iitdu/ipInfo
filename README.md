@@ -69,25 +69,71 @@ docker run --rm --network host -e LISTEN_ADDR=:9090 src-dst-ip
 
 ## OKD
 
-A Route terminates HTTP on the ingress router. The router then dials the pod, so the pod's TCP peer is always an address inside the cluster (`source_ip` and `remote_addr`). That value cannot be turned back into the caller's address.
+A Route terminates HTTP on the ingress router. The router then dials the pod, so `source_ip` and `remote_addr` stay inside the cluster. The caller address is only available in `X-Forwarded-For`.
 
-Call the application through its Route, not through `oc port-forward` and not through the Service ClusterIP. The router puts the address it accepted into `X-Forwarded-For`, and this server reports that address as `client_ip`.
+With an external HAProxy in front, the router accepts the connection from the load balancer. `client_ip` is then the load balancer, for example `192.168.100.10`. The machine that opened the request is still known only to HAProxy. HAProxy has to pass that address to the router.
 
-The default ingress policy already appends the header. To set it explicitly:
+Use an edge or re-encrypt Route. A passthrough Route does not give the application the original address.
+
+### PROXY protocol
+
+Keep HAProxy in TCP mode and send the PROXY protocol to every ingress node. On the same change, tell the OKD router to expect it. Switching only one side drops ingress traffic.
+
+HAProxy backend:
+
+```text
+backend openshift-app-https
+    mode tcp
+    balance roundrobin
+    server router1 10.0.1.11:443 check send-proxy-v2
+    server router2 10.0.1.12:443 check send-proxy-v2
+```
+
+Use the same `send-proxy-v2` on the HTTP backend. Replace the server addresses with the ingress node IPs and ports this cluster publishes.
+
+OKD:
 
 ```bash
 oc patch ingresscontroller default \
   -n openshift-ingress-operator \
   --type=merge \
-  -p '{"spec":{"httpHeaders":{"forwardedHeaderPolicy":"Append"}}}'
+  -p '{"spec":{"endpointPublishingStrategy":{"type":"HostNetwork","hostNetwork":{"protocol":"PROXY"}}}}'
 ```
 
-After the new image is deployed, a request to the Route looks like this in the log:
+For a `NodePortService` publishing strategy, set `spec.endpointPublishingStrategy.nodePort.protocol` to `PROXY` instead. `LoadBalancerService` does not use this field.
+
+After both sides use the PROXY protocol, the router writes the original host into `X-Forwarded-For`. `source_ip` remains the in-cluster hop.
 
 ```text
-client=192.168.1.20 src=10.0.2.2:33306 dst=10.0.1.189:8080 xff="192.168.1.20" method=GET path=/
+client=203.0.113.10 src=10.0.2.2:33830 dst=10.0.1.194:8080 xff="203.0.113.10" method=GET path=/
 ```
 
-`10.0.2.2` remains the in-cluster hop. `client` is the host the router saw.
+The default ingress controller on a non-cloud installer cluster that uses a keepalived VIP does not support this protocol.
 
-If `x_forwarded_for` is empty, the request did not pass through the router. If `client_ip` is still `10.0.2.2`, that is the address the router itself received. A VM-based cluster such as OpenShift Local rewrites the caller to `10.0.2.2` before the packet reaches OKD, and the original LAN address is no longer on the connection. Hitting a node IP from the same network, with a Service `externalTrafficPolicy: Local`, is what preserves the TCP source when there is no HTTP router in front. A Route will still show that preserved address only in `X-Forwarded-For`, not in `remote_addr`.
+### HTTP header
+
+If HAProxy terminates HTTP, overwrite the header with the TCP source it accepted and leave that header in place on the router:
+
+```text
+frontend openshift-app-http
+    bind *:80
+    mode http
+    option forwardfor
+    http-request set-header X-Forwarded-For %[src]
+    default_backend openshift-app-http
+```
+
+```bash
+oc patch ingresscontroller default \
+  -n openshift-ingress-operator \
+  --type=merge \
+  -p '{"spec":{"httpHeaders":{"forwardedHeaderPolicy":"IfNone"}}}'
+```
+
+`Append` instead produces `X-Forwarded-For: <client>, 192.168.100.10`. Set the load balancer as a trusted proxy so the last hop is skipped:
+
+```bash
+oc set env deployment/<name> TRUSTED_PROXIES=192.168.100.10
+```
+
+`TRUSTED_PROXIES` accepts a comma-separated list of IPs or CIDRs.

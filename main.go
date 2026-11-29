@@ -25,13 +25,16 @@ type ipInfo struct {
 	RemoteAddr string `json:"remote_addr"`
 	LocalAddr  string `json:"local_addr"`
 	// ClientIP is the address of the host that sent the request.
-	// On OKD this comes from X-Forwarded-For, which the router sets.
-	// RemoteAddr stays the router or node address, because the router
-	// opens its own TCP connection to the pod.
+	// On OKD the router copies the address it accepted into X-Forwarded-For.
+	// An external load balancer is skipped when it is listed in TRUSTED_PROXIES.
 	ClientIP     string `json:"client_ip"`
 	ForwardedFor string `json:"x_forwarded_for,omitempty"`
 	XRealIP      string `json:"x_real_ip,omitempty"`
 }
+
+// isTrustedProxy reports whether an address is an external load balancer
+// whose hop should be skipped while reading X-Forwarded-For.
+var isTrustedProxy = func(string) bool { return false }
 
 func splitHostPort(addr string) (string, string) {
 	host, port, err := net.SplitHostPort(addr)
@@ -41,23 +44,72 @@ func splitHostPort(addr string) (string, string) {
 	return host, port
 }
 
-// forwardedClientIP returns the client address observed by the OpenShift router.
-// With the default Append policy the router adds that address at the end of
-// X-Forwarded-For. An earlier value can be supplied by the caller and is not
-// the address the cluster actually accepted.
+func newTrustedMatcher(raw string) func(string) bool {
+	var ips []string
+	var nets []*net.IPNet
+	for _, part := range strings.Split(raw, ",") {
+		part = strings.TrimSpace(part)
+		if part == "" {
+			continue
+		}
+		if _, network, err := net.ParseCIDR(part); err == nil {
+			nets = append(nets, network)
+			continue
+		}
+		ips = append(ips, part)
+	}
+	return func(ip string) bool {
+		for _, trusted := range ips {
+			if ip == trusted {
+				return true
+			}
+		}
+		parsed := net.ParseIP(ip)
+		if parsed == nil {
+			return false
+		}
+		for _, network := range nets {
+			if network.Contains(parsed) {
+				return true
+			}
+		}
+		return false
+	}
+}
+
+// clientFromForwarded walks X-Forwarded-For from the right.
+// The OpenShift router appends the address it accepted. When that address is
+// the external load balancer, the preceding value is the original client.
+func clientFromForwarded(xff string) string {
+	var hops []string
+	for _, part := range strings.Split(xff, ",") {
+		part = strings.TrimSpace(part)
+		if part != "" {
+			hops = append(hops, part)
+		}
+	}
+	for i := len(hops) - 1; i >= 0; i-- {
+		if !isTrustedProxy(hops[i]) {
+			return hops[i]
+		}
+	}
+	if len(hops) == 0 {
+		return ""
+	}
+	return hops[0]
+}
+
 func forwardedClientIP(r *http.Request) (xff, xReal, client string) {
 	xff = r.Header.Get("X-Forwarded-For")
 	xReal = strings.TrimSpace(r.Header.Get("X-Real-IP"))
 
 	if xff != "" {
-		parts := strings.Split(xff, ",")
-		client = strings.TrimSpace(parts[len(parts)-1])
-		return xff, xReal, client
+		return xff, xReal, clientFromForwarded(xff)
 	}
-	if xReal != "" {
+	if xReal != "" && !isTrustedProxy(xReal) {
 		return xff, xReal, xReal
 	}
-	return "", "", ""
+	return xff, xReal, ""
 }
 
 func requestIPs(r *http.Request) ipInfo {
@@ -104,6 +156,10 @@ func main() {
 	addr := ":8080"
 	if v := os.Getenv("LISTEN_ADDR"); v != "" {
 		addr = v
+	}
+	if v := os.Getenv("TRUSTED_PROXIES"); v != "" {
+		isTrustedProxy = newTrustedMatcher(v)
+		log.Printf("trusted proxies: %s", v)
 	}
 
 	mux := http.NewServeMux()
